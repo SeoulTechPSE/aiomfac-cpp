@@ -1,0 +1,24 @@
+[build-system]
+requires = ["scikit-build-core>=0.9", "pybind11>=2.12"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "aiomfac_cpp"
+version = "0.1.0"
+description = "C++ core (activity coefficients) for aiomfac_py"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-or-later" }
+dependencies = ["numpy>=1.22"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.scikit-build]
+wheel.packages = ["python/aiomfac_cpp"]
+cmake.build-type = "Release"
+
+[tool.scikit-build.cmake.define]
+AIOMFAC_BUILD_TESTS = "OFF"
+AIOMFAC_BUILD_BENCH = "OFF"
+AIOMFAC_BUILD_PYTHON = "ON"
