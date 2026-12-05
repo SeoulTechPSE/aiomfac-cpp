@@ -7,6 +7,7 @@
 #include <pybind11/stl.h>
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -14,6 +15,9 @@
 
 #include "aiomfac/activity_model.hpp"
 #include "aiomfac/species_model.hpp"
+#include "aiomfac/lle.hpp"
+#include "aiomfac/spinodal.hpp"
+#include "aiomfac/gp_partition.hpp"
 
 namespace py = pybind11;
 using namespace aiomfac;
@@ -159,6 +163,64 @@ private:
     std::unique_ptr<SpeciesModel> m_;
 };
 
+std::vector<Component> to_components(const CompList& comps) {
+    std::vector<Component> cs;
+    for (const auto& c : comps) cs.push_back({std::get<0>(c), std::get<1>(c), std::get<2>(c)});
+    return cs;
+}
+
+/// aiomfac_py.lle.AiomfacGFE in C++
+class PyGFE {
+public:
+    PyGFE(const CompList& comps, double T_K) : g_(to_components(comps), T_K) {}
+    int n() const { return g_.n_species(); }
+    double g(const Arr& x) { return g_.g(ptr(x, n(), "x")); }
+    py::array_t<double> grad(const Arr& x) {
+        py::array_t<double> o(n());
+        g_.grad(ptr(x, n(), "x"), o.mutable_data());
+        return o;
+    }
+    py::array_t<double> activities(const Arr& x) {
+        py::array_t<double> o(n());
+        g_.activities(ptr(x, n(), "x"), o.mutable_data());
+        return o;
+    }
+    py::array_t<double> hess(const Arr& x, double h) {
+        py::array_t<double> H({n(), n()});
+        g_.hess(ptr(x, n(), "x"), H.mutable_data(), h);
+        return H;
+    }
+    std::vector<bool> is_electrolyte() const { return g_.is_electrolyte(); }
+    AiomfacGFE& gfe() { return g_; }
+
+private:
+    AiomfacGFE g_;
+};
+
+py::dict pep_dict(const PhaseSplitResult& r) {
+    py::array_t<double> y(r.n_phases), x({r.n_phases, r.n_species});
+    std::copy(r.y.begin(), r.y.end(), y.mutable_data());
+    std::copy(r.x.begin(), r.x.end(), x.mutable_data());
+    py::dict d;
+    d["y"] = y;
+    d["x"] = x;
+    d["converged"] = r.converged;
+    d["n_outer_iter"] = r.n_outer_iter;
+    d["nu_final"] = r.nu_final;
+    return d;
+}
+
+PepOptions pep_opts(double eps_init, int max_outer, double tol, double eps_y, double merge_tol, bool verbose) {
+    PepOptions o;
+    o.eps_init = eps_init;
+    o.max_outer = max_outer;
+    o.tol = tol;
+    o.eps_y = eps_y;
+    o.merge_tol = merge_tol;
+    o.verbose = verbose;
+    return o;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_core, m) {
@@ -198,4 +260,100 @@ PYBIND11_MODULE(_core, m) {
         .def("jacobian", &PySpeciesModel::jacobian, py::arg("n"), py::arg("T_K"))
         .def("ln_a_and_jacobian", &PySpeciesModel::ln_a_and_jacobian, py::arg("n"), py::arg("T_K"))
         .def("ln_a_batch", &PySpeciesModel::ln_a_batch, py::arg("n"), py::arg("T_K"));
+    py::class_<PyGFE>(m, "AiomfacGFE")
+        .def(py::init<const CompList&, double>(), py::arg("components"), py::arg("T_K"))
+        .def_property_readonly("n_species", &PyGFE::n)
+        .def_property_readonly("is_electrolyte", &PyGFE::is_electrolyte)
+        .def("g", &PyGFE::g, py::arg("x"))
+        .def("grad", &PyGFE::grad, py::arg("x"))
+        .def("activities", &PyGFE::activities, py::arg("x"))
+        .def("hess", &PyGFE::hess, py::arg("x"), py::arg("h") = 2.0e-4);
+    m.def(
+        "solve_pep_gfe",
+        [](PyGFE& gfe, const std::vector<double>& b, double eps_init, int max_outer, double tol, double eps_y,
+           double merge_tol, bool verbose) {
+            return pep_dict(solve_pep_gfe(gfe.gfe(), b, pep_opts(eps_init, max_outer, tol, eps_y, merge_tol, verbose)));
+        },
+        py::arg("gfe"), py::arg("b"), py::arg("eps_init") = 0.03, py::arg("max_outer") = 200, py::arg("tol") = 1.0e-9,
+        py::arg("eps_y") = 1.0e-8, py::arg("merge_tol") = 1.0e-3, py::arg("verbose") = false,
+        "interior-point LLE (aiomfac_py.lle.solve_pep_gfe) for a C++ AiomfacGFE; returns a dict");
+    m.def(
+        "reduced_hessian",
+        [](PyGFE& gfe, const std::vector<double>& x, int dep_index, double h) {
+            const int k = gfe.n() - 1;
+            const std::vector<double> H = reduced_hessian(gfe.gfe(), x, dep_index, h);
+            py::array_t<double> a({k, k});
+            std::copy(H.begin(), H.end(), a.mutable_data());
+            return a;
+        },
+        py::arg("gfe"), py::arg("x"), py::arg("dep_index") = -1, py::arg("h") = 5.0e-4);
+    m.def(
+        "stability_determinant",
+        [](PyGFE& gfe, const std::vector<double>& x, int dep_index) {
+            return stability_determinant(gfe.gfe(), x, dep_index);
+        },
+        py::arg("gfe"), py::arg("x"), py::arg("dep_index") = -1);
+    m.def(
+        "stability_map",
+        [](const CompList& comps, double T_K, const py::array_t<double, py::array::c_style | py::array::forcecast>& X,
+           int dep_index) {
+            if (X.ndim() != 2 || X.shape(1) != static_cast<py::ssize_t>(comps.size()))
+                throw std::invalid_argument("compositions must have shape (n_points, n_species)");
+            std::vector<double> xs(X.data(), X.data() + X.size());
+            const std::vector<double> L = stability_map(to_components(comps), T_K, xs, dep_index);
+            return to_np(L);
+        },
+        py::arg("components"), py::arg("T_K"), py::arg("compositions"), py::arg("dep_index") = -1);
+    using CompT = std::tuple<int, std::string, std::vector<std::pair<int, int>>>;
+    m.def(
+        "gp_partition",
+        [](const CompT& salt, const std::vector<std::tuple<CompT, double, double, double>>& orgs, double n_salt,
+           double T_K, double RH, double V_gas_m3, int max_iter, double relax, double tol,
+           std::optional<std::pair<double, double>> bracket, bool check_lle, const std::string& method, int n_stages) {
+            std::vector<VolatileSpecies> vs;
+            for (const auto& o : orgs) {
+                const CompT& c = std::get<0>(o);
+                vs.push_back({{std::get<0>(c), std::get<1>(c), std::get<2>(c)}, std::get<1>(o), std::get<2>(o),
+                              std::get<3>(o)});
+            }
+            GPOptions opt;
+            opt.max_iter = max_iter;
+            opt.relax = relax;
+            opt.tol = tol;
+            if (bracket) {
+                opt.has_bracket = true;
+                opt.bracket_lo = bracket->first;
+                opt.bracket_hi = bracket->second;
+            }
+            opt.check_lle = check_lle;
+            if (method == "lm")
+                opt.method = GPMethod::LM;
+            else if (method == "pseudo_transient")
+                opt.method = GPMethod::PseudoTransient;
+            else if (method == "successive_substitution")
+                opt.method = GPMethod::SuccessiveSubstitution;
+            else
+                throw std::invalid_argument("method must be 'lm', 'pseudo_transient', or 'successive_substitution'");
+            opt.n_stages = n_stages;
+            GPResult r;
+            {
+                py::gil_scoped_release release;
+                r = gp_partition({std::get<0>(salt), std::get<1>(salt), std::get<2>(salt)}, vs, n_salt, T_K, RH,
+                                 V_gas_m3, opt);
+            }
+            py::dict d;
+            d["RH"] = r.RH;
+            d["converged"] = r.converged;
+            d["n_iter"] = r.n_iter;
+            d["n_water_PM"] = r.n_water_PM;
+            d["n_org_PM"] = to_np(r.n_org_PM);
+            d["n_org_gas"] = to_np(r.n_org_gas);
+            d["activities_org"] = to_np(r.activities_org);
+            d["aw"] = r.aw;
+            d["phases"] = pep_dict(r.phases);
+            return d;
+        },
+        py::arg("salt"), py::arg("organics"), py::arg("n_salt"), py::arg("T_K"), py::arg("RH"), py::arg("V_gas_m3"),
+        py::arg("max_iter") = 60, py::arg("relax") = 0.5, py::arg("tol") = 1.0e-6, py::arg("n_water_bracket") = py::none(),
+        py::arg("check_lle") = true, py::arg("method") = "lm", py::arg("n_stages") = 8);
 }

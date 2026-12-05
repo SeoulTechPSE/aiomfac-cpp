@@ -2,7 +2,7 @@
 
 C++ port of [aiomfac_py](https://github.com/SeoulTechPSE/aiomfac-python), the Python port of the AIOMFAC activity-coefficient model.
 
-**Status: phases 0–3 (the activity-coefficient core, its Python binding and exact derivatives).** Done so far:
+**Status: phases 0–3 done; phase 4 (solvers) in progress: track A (LLE, spinodal, gas–particle partitioning) done.** Done so far:
 
 - LR, MR and SR terms
 - composition conversions
@@ -13,7 +13,9 @@ C++ port of [aiomfac_py](https://github.com/SeoulTechPSE/aiomfac-python), the Py
 - the Python module `aiomfac_cpp`, which puts the C++ core behind `aiomfac_py.ActivityModel` (phase 2, below)
 - `SpeciesModel`: ln a of a liquid as a function of species amounts with its exact Jacobian d ln a/dn by forward-mode automatic differentiation, used by `PhaseEquilibrium(hess_scheme="ad")` without jax (phase 3, below)
 
-The phase-equilibrium solvers (LLE, SLE, `PhaseEquilibrium`, gas–particle partitioning) are later phases.
+- the interior-point LLE solver, the spinodal stability test and gas–particle partitioning, with ports of SciPy's `brentq` and trust-region reflective `least_squares` (phase 4, track A, below)
+
+Still in Python: the SLE solver and `PhaseEquilibrium` (phase 4, track B).
 
 ## Build
 
@@ -24,7 +26,7 @@ cmake --build build -j
 ./build/aiomfac_bench 200
 ```
 
-You need C++17 and CMake ≥ 3.16. nlohmann/json is used only by the tests; CMake fetches it if it is not installed. MINPACK `hybrd`/`lmdif` are vendored from cminpack v1.3.16 in `third_party/cminpack`. They are the same routines that `scipy.optimize.root` calls in the Python port.
+You need C++17 and CMake ≥ 3.16. CMake fetches Eigen 3.4 (header-only, MPL-2.0) if it is not installed. nlohmann/json is used only by the tests; CMake fetches it too if needed. MINPACK `hybrd`/`lmdif` are vendored from cminpack v1.3.16 in `third_party/cminpack`. They are the same routines that `scipy.optimize.root` calls in the Python port.
 
 ## Python: aiomfac_cpp (phase 2)
 
@@ -108,6 +110,38 @@ Wall time [s] of one solve in a fresh interpreter (load average ~10). Python "ad
 
 One Jacobian costs about 1–3 `ln_a` evaluations in C++ (0.15–0.3 ms measured under heavy load, against 1.8–2.3 ms for the compiled jax Jacobian). With the exact Jacobian the solver needs 8–69 % fewer activity evaluations. The remaining time is again the Python solver logic (phase 4).
 
+## Solvers, track A (phase 4)
+
+| C++ | Python | content |
+|---|---|---|
+| `include/aiomfac/lle.hpp`, `src/lle.cpp` | `lle.py` | `AiomfacGFE` (g = Σ x ln a, its gradient and finite-difference Hessian) and the primal-dual interior-point / active-set LLE solver `solve_pep` (JOTA-2); generic `GibbsEnergyFunction` interface |
+| `include/aiomfac/spinodal.hpp`, `src/spinodal.cpp` | `spinodal.py` | reduced (tangent-plane) Hessian, stability determinant, stability maps |
+| `include/aiomfac/gp_partition.hpp`, `src/gp_partition.cpp` | `gp_partition.py` | RH-dependent gas/particle partitioning: methods "lm", "pseudo_transient", "successive_substitution" |
+| `include/aiomfac/optimize.hpp`, `src/optimize.cpp` | SciPy 1.15 | `brentq` and `least_squares(method="trf")` with bounds (2-point Jacobian, exact trust-region solver) |
+
+`install()` routes `lle.AiomfacGFE` (`activities`, `g`, `grad`, `hess`), `lle.solve_pep_gfe` / `solve_pep` (for an `AiomfacGFE`; other Gibbs energy objects keep the Python solver), `spinodal.reduced_hessian` / `stability_determinant` / `stability_map` and `gp_partition.gp_partition` through C++ (also the names that `aiomfac_py` and `gp_partition` re-export).
+
+One deliberate numerical difference: the Newton systems of the LLE solver are solved with Eigen's complete orthogonal decomposition instead of an SVD. The KKT matrices reach condition numbers near 1e17 (rows scaled by θ/y with y ≈ 1e-6). On such a matrix numpy's `lstsq` (LAPACK `gelsd`) is off the exact minimum-norm solution (computed with 60 digits) by 3.7e-7, Eigen's SVDs by 1e-4, and the COD by round-off. With an SVD the C++ solver ended a borderline case (water + 1-butanol, x_w = 0.97) with one phase instead of Python's two; with the COD every case matches.
+
+### Verification
+
+| check | result |
+|---|---|
+| `AiomfacGFE` g / grad vs Python, 5 systems (water + 1-butanol, + NaCl, water + pinic acid + AS, water + glycerol + NaCl, + H2SO4) | ≤ 2e-15 relative; Hessian ≤ 1e-8 |
+| `solve_pep`, 8 AIOMFAC feeds and 7 regular-solution cases (`tests/golden/lle.json`) | same number of phases and outer iterations, compositions and amounts ≤ 1.8e-8 |
+| reduced Hessian, stability determinant, 3 stability maps of 40 points (incl. NaN points) | ≤ 2.6e-8 relative (second differences of g), same signs and NaN positions |
+| `least_squares` trf, 6 bounded problems; `brentq`, 4 cases (`tests/golden/optimize.json`) | solutions ≤ 8e-11, **identical** nfev, njev and status; brentq roots bitwise identical |
+| `gp_partition`, 10 cases, all 3 methods (`tests/golden/gp_partition.json`) | identical convergence flags and iteration counts; state ≤ 1.7e-11 (≤ 7e-13 for converged cases); diagnostic LLE phases ≤ 6e-8 (≤ 1.5e-4 for one solve that stops at its iteration limit in both) |
+| aiomfac-python `test_lle`, `test_lle_aiomfac`, `test_spinodal`, `test_gp_partition` with the C++ core | 45 / 45 pass |
+
+### Speed
+
+| | Python | C++ | |
+|---|---|---|---|
+| `solve_pep`, the 8 AIOMFAC feeds | 3.68 s | 0.026 s | ~140× |
+| `gp_partition`, the 10 cases | 5.03 s | 0.057 s | ~90× (72–121×) |
+| the four aiomfac-python test files above | 10.6 s | 0.23 s | ~46× (incl. pytest overhead) |
+
 ## Layout
 
 | path | content | Python counterpart |
@@ -124,6 +158,7 @@ One Jacobian costs about 1–3 `ln_a` evaluations in C++ (0.15–0.3 ms measured
 | `tools/make_golden.py` | regenerates `tests/golden/activity.json` | |
 | `tools/bench_python.py` | Python timing on the same points as `bench/` | |
 | `python/src/bindings.cpp`, `python/aiomfac_cpp/` | pybind11 module, `install()` patch, pytest plugin | |
+| `tools/make_golden_lle.py`, `make_golden_optimize.py`, `make_golden_gp.py` | regenerate the phase-4 golden data | |
 | `tools/bench_solvers.py` | `pe_bench` cases with the Python and the C++ core (`PE_HESS=ad` for the exact Jacobian) | |
 | `include/aiomfac/dual.hpp`, `include/aiomfac/species_model.hpp`, `src/species_model.cpp` | dual numbers, ln a(n) and its exact Jacobian | `ad_activity.py` |
 

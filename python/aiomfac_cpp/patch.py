@@ -13,6 +13,13 @@
   carbonate); speciated systems keep the Python code.
 * ``PhaseEquilibrium._use_ad``: true for ``hess_scheme="ad"`` with an explicit liquid model whose C++ species model
   could be built (jax not needed).
+* ``lle`` (phase 4): ``AiomfacGFE`` builds a C++ twin, and its ``activities``, ``g``, ``grad`` and ``hess`` call it;
+  ``solve_pep_gfe`` runs the whole interior-point solve in C++ for an ``AiomfacGFE`` (other Gibbs energy objects keep
+  the Python solver). ``solve_pep`` and the names imported by ``gp_partition`` follow.
+* ``gp_partition.gp_partition``: the whole solve (forced-single-phase partitioning with SciPy's trust-region
+  reflective least squares, brentq or the RH continuation, then the diagnostic LLE solve) in C++.
+* ``spinodal``: ``reduced_hessian``, ``stability_determinant`` (for an ``AiomfacGFE``) and ``stability_map`` in C++
+  (also the names re-exported by the ``aiomfac_py`` package).
 
 Everything else of the objects is the Python code as before. Subclasses that override these methods
 (``gibbs_model.GibbsLiquidModel``) keep their own versions.
@@ -27,7 +34,10 @@ import math
 
 import numpy as np
 
+from ._core import AiomfacGFE as _CppGFE
 from ._core import CoreModel, SpeciesModel
+from ._core import solve_pep_gfe as _cpp_solve_pep_gfe
+from . import _core
 
 _ORIG: list = []          # (owner class, attribute name, original)
 
@@ -66,6 +76,15 @@ def _set(owner, name, f):
     f.__doc__ = (orig.__doc__ or "") + "\n\n(C++ core: aiomfac_cpp)"
     setattr(owner, name, f)
     return orig
+
+
+def _set_module(mod, name, f):
+    """replace a module-level function (kept on the module's __dict__, restored by uninstall)"""
+    orig = mod.__dict__[name]
+    _ORIG.append((mod, name, orig))
+    f.__name__ = name
+    f.__doc__ = (orig.__doc__ or "") + "\n\n(C++ core: aiomfac_cpp)"
+    setattr(mod, name, f)
 
 
 def _install_activity_model():
@@ -187,12 +206,154 @@ def _install_liquid_models():
     _set(PEq, "_use_ad", _use_ad)
 
 
+def _install_lle():
+    from aiomfac_py import lle as L
+
+    G = L.AiomfacGFE
+    orig_init = G.__dict__["__init__"]
+    orig_act, orig_g, orig_grad, orig_hess = (G.__dict__[k] for k in ("activities", "g", "grad", "hess"))
+    orig_solve = L.__dict__["solve_pep_gfe"]
+
+    def __init__(self, components, T_K):
+        orig_init(self, components, T_K)
+        try:
+            self._cpp_gfe = _CppGFE([(int(c.number), str(c.name), [(int(s), int(q)) for s, q in c.subgroups])
+                                     for c in self.components], float(self.T_K))
+            self._cpp_T = float(self.T_K)
+        except Exception:
+            self._cpp_gfe = None
+
+    def _cg(self):
+        c = self.__dict__.get("_cpp_gfe")
+        # the C++ twin holds the components and temperature it was built with
+        if c is not None and type(self) is G and float(self.T_K) == self.__dict__.get("_cpp_T"):
+            return c
+        return None
+
+    def activities(self, x):
+        c = _cg(self)
+        return orig_act(self, x) if c is None else c.activities(np.asarray(x, dtype=float))
+
+    def g(self, x):
+        c = _cg(self)
+        return orig_g(self, x) if c is None else c.g(np.asarray(x, dtype=float))
+
+    def grad(self, x, h: float = 2.0e-5):
+        c = _cg(self)
+        return orig_grad(self, x, h) if c is None else c.grad(np.asarray(x, dtype=float))
+
+    def hess(self, x, h: float = 2.0e-4):
+        c = _cg(self)
+        return orig_hess(self, x, h) if c is None else c.hess(np.asarray(x, dtype=float), float(h))
+
+    def solve_pep_gfe(gfe, b, *, eps_init=0.03, max_outer=200, tol=1.0e-9, eps_y=L._EPS_Y_DEFAULT, merge_tol=1.0e-3,
+                      verbose=False):
+        c = _cg(gfe) if isinstance(gfe, G) else None
+        if c is None:
+            return orig_solve(gfe, b, eps_init=eps_init, max_outer=max_outer, tol=tol, eps_y=eps_y,
+                              merge_tol=merge_tol, verbose=verbose)
+        r = _cpp_solve_pep_gfe(c, [float(v) for v in np.asarray(b, dtype=float).ravel()], float(eps_init),
+                               int(max_outer), float(tol), float(eps_y), float(merge_tol), bool(verbose))
+        return L.PhaseSplitResult(**r)
+
+    for f in (__init__, activities, g, grad, hess):
+        _set(G, f.__name__, f)
+    _set_module(L, "solve_pep_gfe", solve_pep_gfe)
+    import importlib
+    GP = importlib.import_module("aiomfac_py.gp_partition")
+    if GP.__dict__.get("solve_pep_gfe") is orig_solve:
+        _set_module(GP, "solve_pep_gfe", solve_pep_gfe)
+
+
+def _comp_tuples(components):
+    return [(int(c.number), str(c.name), [(int(s), int(q)) for s, q in c.subgroups]) for c in components]
+
+
+def _install_spinodal():
+    import aiomfac_py
+    from aiomfac_py import lle as L
+    from aiomfac_py import spinodal as S
+
+    G = L.AiomfacGFE
+    orig_rh, orig_det, orig_map = S.reduced_hessian, S.stability_determinant, S.stability_map
+
+    def twin(gfe):
+        c = gfe.__dict__.get("_cpp_gfe") if type(gfe) is G else None
+        return c if c is not None and float(gfe.T_K) == gfe.__dict__.get("_cpp_T") else None
+
+    def dep(n, dep_index):
+        return -1 if dep_index is None else (int(dep_index) + n if int(dep_index) < 0 else int(dep_index))
+
+    def reduced_hessian(gfe, x, dep_index=None, h=5.0e-4):
+        c = twin(gfe)
+        if c is None:
+            return orig_rh(gfe, x, dep_index=dep_index, h=h)
+        return _core.reduced_hessian(c, [float(v) for v in np.asarray(x, dtype=float).ravel()],
+                                     dep(c.n_species, dep_index), float(h))
+
+    def stability_determinant(gfe, x, dep_index=None):
+        c = twin(gfe)
+        if c is None:
+            return orig_det(gfe, x, dep_index=dep_index)
+        return _core.stability_determinant(c, [float(v) for v in np.asarray(x, dtype=float).ravel()],
+                                           dep(c.n_species, dep_index))
+
+    def stability_map(components, T_K, compositions, dep_index=None):
+        try:
+            comps = _comp_tuples(components)
+            return _core.stability_map(comps, float(T_K), np.asarray(compositions, dtype=float),
+                                       dep(len(comps), dep_index))
+        except Exception:
+            return orig_map(components, T_K, compositions, dep_index=dep_index)
+
+    for f, orig in ((reduced_hessian, orig_rh), (stability_determinant, orig_det), (stability_map, orig_map)):
+        _set_module(S, f.__name__, f)
+        if aiomfac_py.__dict__.get(f.__name__) is orig:
+            _set_module(aiomfac_py, f.__name__, f)
+
+
+def _install_gp_partition():
+    import importlib
+
+    import aiomfac_py
+    from aiomfac_py import lle as L
+
+    GP = importlib.import_module("aiomfac_py.gp_partition")   # the package re-exports a function of this name
+    orig = GP.__dict__["gp_partition"]
+
+    def gp_partition(salt, organics, n_salt, T_K, RH, V_gas_m3, *, max_iter=60, relax=0.5, tol=1.0e-6,
+                     n_water_bracket=None, check_lle=True, method="lm", n_stages=8):
+        if method not in ("lm", "pseudo_transient", "successive_substitution"):
+            return orig(salt, organics, n_salt, T_K, RH, V_gas_m3, max_iter=max_iter, relax=relax, tol=tol,
+                        n_water_bracket=n_water_bracket, check_lle=check_lle, method=method, n_stages=n_stages)
+        try:
+            d = _core.gp_partition(
+                _comp_tuples([salt])[0],
+                [(_comp_tuples([o.component])[0], float(o.M), float(o.p0_Pa), float(o.n_total)) for o in organics],
+                float(n_salt), float(T_K), float(RH), float(V_gas_m3), int(max_iter), float(relax), float(tol),
+                None if n_water_bracket is None else (float(n_water_bracket[0]), float(n_water_bracket[1])),
+                bool(check_lle), str(method), int(n_stages))
+        except Exception:          # anything the C++ side refuses: the Python code (and its own errors)
+            return orig(salt, organics, n_salt, T_K, RH, V_gas_m3, max_iter=max_iter, relax=relax, tol=tol,
+                        n_water_bracket=n_water_bracket, check_lle=check_lle, method=method, n_stages=n_stages)
+        d["phases"] = L.PhaseSplitResult(**d["phases"])
+        d["RH"] = RH
+        return GP.GPResult(**d)
+
+    _set_module(GP, "gp_partition", gp_partition)
+    if aiomfac_py.__dict__.get("gp_partition") is orig:
+        _set_module(aiomfac_py, "gp_partition", gp_partition)
+
+
 def install() -> None:
     """Route aiomfac_py through the C++ core (idempotent)."""
     if _ORIG:
         return
     _install_activity_model()
     _install_liquid_models()
+    _install_lle()
+    _install_spinodal()
+    _install_gp_partition()
 
 
 def uninstall() -> None:
