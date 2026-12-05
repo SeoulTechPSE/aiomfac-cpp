@@ -28,7 +28,7 @@ endif()
 # --- core library ---------------------------------------------------------------------------------------------
 add_library(aiomfac
   src/params_data.cpp src/system.cpp src/terms.cpp src/composition.cpp src/dissociation.cpp src/model.cpp
-  src/io.cpp src/c_api.cpp)
+  src/io.cpp src/c_api.cpp src/species_model.cpp)
 target_include_directories(aiomfac PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(aiomfac PRIVATE aiomfac_minpack)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")

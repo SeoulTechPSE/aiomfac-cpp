@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include "aiomfac/activity_model.hpp"
+#include "aiomfac/species_model.hpp"
 
 using json = nlohmann::json;
 using namespace aiomfac;
@@ -153,6 +154,45 @@ void test_input_file_reader() {
     check(ic.components.size() == 6 && ic.T_K.size() == 12, "input_0001.txt: 6 components, 12 points");
 }
 
+void test_species_jacobian() {
+    // exact Jacobian (dual numbers) against central differences of ln_a; also with a CO2(aq) species
+    const std::vector<Component> comps = {{1, "Water", {{16, 1}}},
+                                          {2, "pinic_acid", {{1, 2}, {2, 2}, {3, 2}, {4, 1}, {137, 2}}},
+                                          {3, "NaCl", {{202, 1}, {242, 1}}}};
+    for (bool co2 : {false, true}) {
+        SpeciesModel sm(comps, true, {{true, 0}, {false, 0}}, co2);
+        const int N = sm.n_species();
+        check(N == (co2 ? 5 : 4), "species count");
+        const std::vector<std::vector<double>> pts = {{1.0, 0.05, 0.2, 0.2, 1e-4}, {0.3, 0.6, 1e-3, 1e-3, 1e-6},
+                                                      {2.0, 1e-4, 0.8, 0.8, 1e-3}};
+        for (double T : {270.0, 298.15, 313.0}) {
+            for (const auto& p : pts) {
+                std::vector<double> n(p.begin(), p.begin() + N), J(N * N), J2(N * N), la(N), la2(N), up(N), dn(N);
+                sm.jacobian(n.data(), T, J.data());
+                sm.ln_a_and_jacobian(n.data(), T, la2.data(), J2.data());
+                sm.ln_a(n.data(), T, la.data());
+                check(la == la2 && J == J2, "ln_a_and_jacobian equals ln_a + jacobian");
+                double err = 0.0, scale = 1.0;
+                for (int j = 0; j < N; ++j) {
+                    const double h = 1e-6 * n[j];
+                    std::vector<double> np_ = n, nm = n;
+                    np_[j] += h;
+                    nm[j] -= h;
+                    sm.ln_a(np_.data(), T, up.data());
+                    sm.ln_a(nm.data(), T, dn.data());
+                    for (int i = 0; i < N; ++i) {
+                        const double fd = (up[i] - dn[i]) / (2 * h);
+                        err = std::max(err, std::fabs(fd - J[i * N + j]) * n[j]);
+                        scale = std::max(scale, std::fabs(J[i * N + j]) * n[j]);
+                    }
+                }
+                check(err / scale < 1e-7, "species Jacobian vs central differences (co2=" + std::to_string(co2) +
+                                              ", T=" + std::to_string(T) + "): " + std::to_string(err / scale));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -160,6 +200,7 @@ int main() {
         test_golden();
         test_rejects_missing_parameters();
         test_input_file_reader();
+        test_species_jacobian();
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

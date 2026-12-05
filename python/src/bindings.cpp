@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "aiomfac/activity_model.hpp"
+#include "aiomfac/species_model.hpp"
 
 namespace py = pybind11;
 using namespace aiomfac;
@@ -108,6 +109,56 @@ private:
     RangeTerms terms_;
 };
 
+using CompList = std::vector<std::tuple<int, std::string, std::vector<std::pair<int, int>>>>;
+
+/// ln a(n) of a liquid with explicit species and its exact Jacobian (aiomfac_py.ad_activity in C++)
+class PySpeciesModel {
+public:
+    PySpeciesModel(const CompList& comps, bool assume_complete, const std::vector<std::pair<bool, int>>& ions,
+                   bool co2) {
+        std::vector<Component> cs;
+        for (const auto& c : comps) cs.push_back({std::get<0>(c), std::get<1>(c), std::get<2>(c)});
+        m_ = std::make_unique<SpeciesModel>(cs, assume_complete, ions, co2);
+    }
+    int n_species() const { return m_->n_species(); }
+
+    py::array_t<double> ln_a(const Arr& n, double T_K) {
+        const int N = m_->n_species();
+        py::array_t<double> out(N);
+        m_->ln_a(ptr(n, N, "n"), T_K, out.mutable_data());
+        return out;
+    }
+    py::array_t<double> jacobian(const Arr& n, double T_K) {
+        const int N = m_->n_species();
+        py::array_t<double> J({N, N});
+        m_->jacobian(ptr(n, N, "n"), T_K, J.mutable_data());
+        return J;
+    }
+    py::tuple ln_a_and_jacobian(const Arr& n, double T_K) {
+        const int N = m_->n_species();
+        py::array_t<double> out(N), J({N, N});
+        m_->ln_a_and_jacobian(ptr(n, N, "n"), T_K, out.mutable_data(), J.mutable_data());
+        return py::make_tuple(out, J);
+    }
+    /// ln a for many compositions: n of shape (B, N)
+    py::array_t<double> ln_a_batch(const py::array_t<double, py::array::c_style | py::array::forcecast>& n, double T_K) {
+        const int N = m_->n_species();
+        if (n.ndim() != 2 || n.shape(1) != N) throw std::invalid_argument("n must have shape (B, N)");
+        const py::ssize_t B = n.shape(0);
+        py::array_t<double> out({B, static_cast<py::ssize_t>(N)});
+        const double* src = n.data();
+        double* dst = out.mutable_data();
+        {
+            py::gil_scoped_release release;
+            for (py::ssize_t b = 0; b < B; ++b) m_->ln_a(src + b * N, T_K, dst + b * N);
+        }
+        return out;
+    }
+
+private:
+    std::unique_ptr<SpeciesModel> m_;
+};
+
 }  // namespace
 
 PYBIND11_MODULE(_core, m) {
@@ -139,4 +190,12 @@ PYBIND11_MODULE(_core, m) {
         .def_property_readonly("n_cation", [](const CoreModel& c) { return c.mixture().n_cation(); })
         .def_property_readonly("n_anion", [](const CoreModel& c) { return c.mixture().n_anion(); })
         .def_property_readonly("ngi", [](const CoreModel& c) { return c.mixture().ngi; });
+    py::class_<PySpeciesModel>(m, "SpeciesModel")
+        .def(py::init<const CompList&, bool, const std::vector<std::pair<bool, int>>&, bool>(), py::arg("components"),
+             py::arg("assume_complete"), py::arg("ions"), py::arg("co2") = false)
+        .def_property_readonly("n_species", &PySpeciesModel::n_species)
+        .def("ln_a", &PySpeciesModel::ln_a, py::arg("n"), py::arg("T_K"))
+        .def("jacobian", &PySpeciesModel::jacobian, py::arg("n"), py::arg("T_K"))
+        .def("ln_a_and_jacobian", &PySpeciesModel::ln_a_and_jacobian, py::arg("n"), py::arg("T_K"))
+        .def("ln_a_batch", &PySpeciesModel::ln_a_batch, py::arg("n"), py::arg("T_K"));
 }

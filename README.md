@@ -2,7 +2,7 @@
 
 C++ port of [aiomfac_py](https://github.com/SeoulTechPSE/aiomfac-python), the Python port of the AIOMFAC activity-coefficient model.
 
-**Status: phases 0–2 (the activity-coefficient core and its Python binding).** Done so far:
+**Status: phases 0–3 (the activity-coefficient core, its Python binding and exact derivatives).** Done so far:
 
 - LR, MR and SR terms
 - composition conversions
@@ -11,6 +11,7 @@ C++ port of [aiomfac_py](https://github.com/SeoulTechPSE/aiomfac-python), the Py
 - an AIOMFAC-web input-file reader
 - a draft C API
 - the Python module `aiomfac_cpp`, which puts the C++ core behind `aiomfac_py.ActivityModel` (phase 2, below)
+- `SpeciesModel`: ln a of a liquid as a function of species amounts with its exact Jacobian d ln a/dn by forward-mode automatic differentiation, used by `PhaseEquilibrium(hess_scheme="ad")` without jax (phase 3, below)
 
 The phase-equilibrium solvers (LLE, SLE, `PhaseEquilibrium`, gas–particle partitioning) are later phases.
 
@@ -66,7 +67,46 @@ The patch does not cover one case: code that edits a model's parameters in place
 
 These were measured one case at a time in fresh interpreters, with the machine at load average ~16. In the aiomfac-python test suite the 17 solver-heavy tests took 70 s with Python and 27 s with the C++ core.
 
-As expected from the profile, the gain is 1.4–3.4×: the activity calculation is no longer the bottleneck. What remains is the Python solver logic, i.e. small NumPy operations, stability-test bookkeeping and finite-difference Hessians. That logic is phase 3 (derivatives) and phase 4 (solvers in C++).
+As expected from the profile, the gain is 1.4–3.4×: the activity calculation is no longer the bottleneck. What remains is the Python solver logic, i.e. small NumPy operations, stability-test bookkeeping and finite-difference Hessians. Phase 3 (below) removes the finite-difference Hessians; the rest is phase 4 (solvers in C++).
+
+## Exact derivatives (phase 3)
+
+`aiomfac::SpeciesModel` (`include/aiomfac/species_model.hpp`) is the C++ port of `aiomfac_py.ad_activity`, the JAX transcription of `ExplicitLiquidModel.ln_a`. The species are the neutrals (water first), the ions in a given order and optionally CO2(aq). It returns ln a of every species (without the reaction constants) and the exact Jacobian d ln a_i/d n_j. The Jacobian is computed with forward-mode dual numbers (`include/aiomfac/dual.hpp`, 8 directions per pass). A species with zero amount gives non-finite entries only in its own row, as in the JAX version. For systems without internal speciation the same function is `LiquidModel.ln_a`.
+
+From Python it is `aiomfac_cpp.SpeciesModel(components, assume_complete, ions, co2)` with `ln_a`, `jacobian`, `ln_a_and_jacobian` and `ln_a_batch`; `aiomfac_cpp.species_model(lm)` builds it for an aiomfac_py liquid model. `install()` additionally replaces:
+
+- `ExplicitLiquidModel.ln_a` and `ln_a_batch`: one C++ call;
+- `ExplicitLiquidModel.hessian_ad`: the C++ Jacobian (symmetrized, inactive rows and columns zero, as before);
+- `LiquidModel.ln_a`: one C++ call for systems without bisulfate or carbonate speciation;
+- `PhaseEquilibrium._use_ad`: true for `hess_scheme="ad"` without jax.
+
+`GibbsLiquidModel` keeps its own methods. The default Hessian scheme of `PhaseEquilibrium` is unchanged ("split"); pass `hess_scheme="ad"` (or set `PE_HESS=ad` for `pe_bench.py`) to use the exact Jacobian.
+
+### Verification
+
+| check | result |
+|---|---|
+| `SpeciesModel.ln_a` vs `ExplicitLiquidModel.ln_a − c` and `LiquidModel.ln_a`, 7 systems (no ions, NaCl, AS, AS+AN, NaCl+H2SO4, carbonate with and without organic) × 3 temperatures | ≤ 4e-15 relative |
+| Jacobian vs `ad_activity.jacobian_for` (jax) | ≤ 1.5e-14 |
+| Jacobian vs central differences (`ctest`, and the same 7 systems) | ≤ 5e-9 (difference-quotient error) |
+| patched `ln_a` / `hessian_ad` / `ln_a_batch` vs the original methods, incl. absent species | 2.5e-13 / 1.8e-14 / 1.4e-14; −inf in the same places |
+| full aiomfac-python test suite (jax installed), pure Python vs C++ core | **identical outcome for all 447 tests**: 430 pass, 17 skipped in both |
+| `pe_bench.py`, 6 cases, `hess_scheme` "split" and "ad" | same phase state, \|ΔG\| ≤ 7e-16, same number of activity evaluations as Python |
+
+### Solver speed (phase 3)
+
+Wall time [s] of one solve in a fresh interpreter (load average ~10). Python "ad" uses jax and includes its compilation (about 2.8 s per run); the C++ "ad" Jacobian needs no compilation.
+
+| case | Python, split | C++ core, split | Python (jax), ad | C++ core, ad | evals split / ad | C++ ad vs Python split |
+|---|---|---|---|---|---|---|
+| llps_as | 0.248 | 0.088 | 3.25 | 0.070 | 512 / 383 | 3.5× |
+| llps_an_solid | 0.644 | 0.302 | 3.59 | 0.295 | 1030 / 942 | 2.2× |
+| dlt_hcl | 0.697 | 0.205 | 3.01 | 0.172 | 1049 / 584 | 4.1× |
+| dlt_3liq | 0.994 | 0.257 | 3.21 | 0.196 | 2051 / 893 | 5.1× |
+| carbonate_closed | 0.309 | 0.109 | 2.84 | 0.103 | 548 / 252 | 3.0× |
+| org_carbonate | 0.753 | 0.194 | 2.97 | 0.123 | 1795 / 557 | 6.1× |
+
+One Jacobian costs about 1–3 `ln_a` evaluations in C++ (0.15–0.3 ms measured under heavy load, against 1.8–2.3 ms for the compiled jax Jacobian). With the exact Jacobian the solver needs 8–69 % fewer activity evaluations. The remaining time is again the Python solver logic (phase 4).
 
 ## Layout
 
@@ -84,7 +124,8 @@ As expected from the profile, the gain is 1.4–3.4×: the activity calculation 
 | `tools/make_golden.py` | regenerates `tests/golden/activity.json` | |
 | `tools/bench_python.py` | Python timing on the same points as `bench/` | |
 | `python/src/bindings.cpp`, `python/aiomfac_cpp/` | pybind11 module, `install()` patch, pytest plugin | |
-| `tools/bench_solvers.py` | `pe_bench` cases with the Python and the C++ core | |
+| `tools/bench_solvers.py` | `pe_bench` cases with the Python and the C++ core (`PE_HESS=ad` for the exact Jacobian) | |
+| `include/aiomfac/dual.hpp`, `include/aiomfac/species_model.hpp`, `src/species_model.cpp` | dual numbers, ln a(n) and its exact Jacobian | `ad_activity.py` |
 
 ```cpp
 #include "aiomfac/activity_model.hpp"
