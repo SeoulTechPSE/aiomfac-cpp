@@ -18,6 +18,17 @@
   the Python solver). ``solve_pep`` and the names imported by ``gp_partition`` follow.
 * ``gp_partition.gp_partition``: the whole solve (forced-single-phase partitioning with SciPy's trust-region
   reflective least squares, brentq or the RH continuation, then the diagnostic LLE solve) in C++.
+* ``sle`` (phase 4): ``SLESolver`` builds a C++ twin in ``__init__``; ``solve``, ``solve_closed``, ``scan_rh``,
+  ``aqueous_state``, ``deliquescence_rh``, ``full_dissolution_rh`` and ``efflorescence_rh`` run on it (the dry LP and
+  the tangent-plane test with HiGHS 1.8 and a port of SciPy's BFGS, the active-set Newton iteration, the closed gas
+  phase); ``binary_saturation`` and ``implied_ln_s_crit`` too. ``verbose=True`` solvers keep the Python code. The
+  private helpers (``_vec``, ``_aq_for``, ...) stay Python and do not share the C++ twin's state.
+* ``phase_equilibrium.PhaseEquilibrium`` (phase 4): a C++ twin built in ``__init__``; ``solve`` (and so
+  ``rh_scan`` and ``drying_path``) runs the whole Gibbs-energy minimization in C++ (outer stability test, the
+  newton / barrier / rand inner solvers, fallbacks, child problems, gases, dry LP with HiGHS), the solver attributes
+  copied over at every call. Python solves for ``verbose=True``, a ``liquid_model``, a replaced ``lm``, subclasses,
+  overridden methods and on any C++ error. The private helpers (``_trial_points``, ``_tpd_minimize``, ...) stay
+  Python and do not share the twin's state.
 * ``spinodal``: ``reduced_hessian``, ``stability_determinant`` (for an ``AiomfacGFE``) and ``stability_map`` in C++
   (also the names re-exported by the ``aiomfac_py`` package).
 
@@ -345,6 +356,264 @@ def _install_gp_partition():
         _set_module(aiomfac_py, "gp_partition", gp_partition)
 
 
+def _install_sle():
+    """sle.SLESolver: a C++ twin built with the solver; every public solve runs on it (same warm starts and
+    AqueousIons caches as the Python class keeps, held on the C++ side). Results come back as sle.SLEResult."""
+    import aiomfac_py
+    from aiomfac_py import sle as S
+
+    Solver = S.SLESolver
+    orig = {k: Solver.__dict__[k] for k in ("__init__", "solve", "solve_closed", "scan_rh", "aqueous_state",
+                                            "deliquescence_rh", "full_dissolution_rh", "efflorescence_rh")}
+
+    def twin(self):
+        d = self.__dict__
+        return None if d.get("verbose") else d.get("_cpp_sle")
+
+    def __init__(self, ions, solids=None, *, mode=None, M_cap=400.0, verbose=False):
+        orig["__init__"](self, ions, solids, mode=mode, M_cap=M_cap, verbose=verbose)
+        try:
+            self.__dict__["_cpp_sle"] = _core.SLESolver(list(self.ions), [s.key for s in self.solids], mode,
+                                                        float(M_cap))
+        except Exception:
+            self.__dict__["_cpp_sle"] = None
+
+    def _res(d):
+        return S.SLEResult(**d)
+
+    def solve(self, feed, T_K, rh, *, p_gas=None, warm=False, tol=1.0e-9, max_outer=80, max_newton=80):
+        t = twin(self)
+        if t is not None:
+            try:
+                return _res(t.solve(dict(feed), float(T_K), float(rh), list((p_gas or {}).items()), bool(warm),
+                                    float(tol), int(max_outer), int(max_newton)))
+            except Exception:
+                pass
+        return orig["solve"](self, feed, T_K, rh, p_gas=p_gas, warm=warm, tol=tol, max_outer=max_outer,
+                             max_newton=max_newton)
+
+    def solve_closed(self, feed, gas_total, T_K, rh, *, n_air, P_atm=1.0, tol=1.0e-9):
+        t = twin(self)
+        if t is not None:
+            try:
+                return _res(t.solve_closed(dict(feed), list(gas_total.items()), float(T_K), float(rh), float(n_air),
+                                           float(P_atm), float(tol)))
+            except Exception:
+                pass
+        return orig["solve_closed"](self, feed, gas_total, T_K, rh, n_air=n_air, P_atm=P_atm, tol=tol)
+
+    def scan_rh(self, feed, T_K, rh_grid, *, descending=False):
+        t = twin(self)
+        if t is not None:
+            try:
+                return [_res(d) for d in t.scan_rh(dict(feed), float(T_K), [float(r) for r in rh_grid],
+                                                     bool(descending))]
+            except Exception:
+                pass
+        return orig["scan_rh"](self, feed, T_K, rh_grid, descending=descending)
+
+    def aqueous_state(self, feed, T_K, rh):
+        t = twin(self)
+        if t is not None:
+            try:
+                d = t.aqueous_state(dict(feed), float(T_K), float(rh))
+                d["feed"] = dict(feed)
+                return _res(d)
+            except Exception:
+                pass
+        return orig["aqueous_state"](self, feed, T_K, rh)
+
+    def deliquescence_rh(self, feed, T_K, lo=0.05, hi=0.995, tol=2.0e-4):
+        t = twin(self)
+        if t is not None:
+            try:
+                return t.deliquescence_rh(dict(feed), float(T_K), float(lo), float(hi), float(tol))
+            except Exception:
+                pass
+        return orig["deliquescence_rh"](self, feed, T_K, lo, hi, tol)
+
+    def full_dissolution_rh(self, feed, T_K, lo=0.05, hi=0.995, tol=2.0e-4):
+        t = twin(self)
+        if t is not None:
+            try:
+                return t.full_dissolution_rh(dict(feed), float(T_K), float(lo), float(hi), float(tol))
+            except Exception:
+                pass
+        return orig["full_dissolution_rh"](self, feed, T_K, lo, hi, tol)
+
+    def efflorescence_rh(self, feed, T_K, ln_s_crit=0.5, lo=0.05, hi=0.995, tol=2.0e-4):
+        t = twin(self)
+        if t is not None:
+            try:
+                if isinstance(ln_s_crit, dict):
+                    dflt, by = 0.5, {k: float(v) for k, v in ln_s_crit.items()}
+                else:
+                    dflt, by = float(ln_s_crit), {}
+                return t.efflorescence_rh(dict(feed), float(T_K), dflt, by, float(lo), float(hi), float(tol))
+            except Exception:
+                pass
+        return orig["efflorescence_rh"](self, feed, T_K, ln_s_crit, lo, hi, tol)
+
+    for name, f in (("__init__", __init__), ("solve", solve), ("solve_closed", solve_closed), ("scan_rh", scan_rh),
+                    ("aqueous_state", aqueous_state), ("deliquescence_rh", deliquescence_rh),
+                    ("full_dissolution_rh", full_dissolution_rh), ("efflorescence_rh", efflorescence_rh)):
+        _set(Solver, name, f)
+
+    orig_bs, orig_lsc = S.__dict__["binary_saturation"], S.__dict__["implied_ln_s_crit"]
+
+    def binary_saturation(solid, T_K, mode=None, M_cap=400.0):
+        try:
+            return _core.binary_saturation(solid, float(T_K), mode, float(M_cap))
+        except Exception:
+            return orig_bs(solid, T_K, mode, M_cap)
+
+    def implied_ln_s_crit(solid, T_K, rh_eff, mode=None):
+        try:
+            return _core.implied_ln_s_crit(solid, float(T_K), float(rh_eff), mode)
+        except Exception:
+            return orig_lsc(solid, T_K, rh_eff, mode)
+
+    for name, f, o in (("binary_saturation", binary_saturation, orig_bs),
+                       ("implied_ln_s_crit", implied_ln_s_crit, orig_lsc)):
+        _set_module(S, name, f)
+        if aiomfac_py.__dict__.get(name) is o:
+            _set_module(aiomfac_py, name, f)
+
+
+_PE_OPTIONS = ("tol_tpd", "tpd_critical", "tpd_critical_dist", "seed_fractions", "seed_method", "hess_scheme",
+               "hess_reuse_tol", "tpd_hess_reuse_tol", "tpd_method", "tpd_early_stop", "inner_method", "si_tol",
+               "fallback_inner", "fallback_first", "rand_stall_iterations", "warm_project", "liquid_exchange",
+               "tpd_min_water", "newton_mu0", "newton_mu_factor", "newton_mu_min", "trace_tol")
+
+
+def _install_phase_equilibrium():
+    """phase_equilibrium.PhaseEquilibrium: a C++ twin built with the solver; ``solve`` (and with it ``rh_scan`` and
+    ``drying_path``, which call it) runs on the twin, with the solver attributes copied over at every call. The
+    twin keeps its own warm-start state (speciation caches, child problems for feeds without some species), as the
+    Python object does. Python solves instead: ``verbose=True``, a ``liquid_model`` (e.g. a GibbsLiquidModel) or a
+    replaced ``lm``, a subclass, methods overridden on the instance or the class, a changed ``T`` / ``k_mode`` /
+    ``all_solids``, and any error on the C++ side (the Python rerun then raises the Python error). A pending Python
+    signal (Ctrl-C, the SIGALRM time limit of ``diagram``) stops the C++ solve and is raised as usual. The C++
+    activity evaluations are added to ``pe.lm.n_eval`` / ``n_jac`` (child problems included)."""
+    import types
+
+    from aiomfac_py import phase_equilibrium as PE
+
+    PEq = PE.PhaseEquilibrium
+    orig_init, orig_solve = PEq.__dict__["__init__"], PEq.__dict__["solve"]
+    kinds = (types.FunctionType, staticmethod, classmethod, property)
+
+    def __init__(self, organics, ions, T_K, *, k_mode=None, solid_keys=None, speciation="explicit",
+                 liquid_model=None):
+        orig_init(self, organics, ions, T_K, k_mode=k_mode, solid_keys=solid_keys, speciation=speciation,
+                  liquid_model=liquid_model)
+        d = self.__dict__
+        tw = None
+        if liquid_model is None:
+            try:
+                tw = _core.PhaseEquilibrium(_comp_tuples(organics), [str(i) for i in ions], float(T_K), k_mode,
+                                            None if solid_keys is None else [str(k) for k in solid_keys],
+                                            speciation)
+                if (tw.names != list(self.names) or tw.species_names != list(self.sp_names)
+                        or tw.solid_keys != [s.key for s in self.all_solids]):
+                    tw = None
+            except Exception:
+                tw = None
+        d["_cpp_pe"] = tw
+        d["_cpp_lm"] = self.lm
+        d["_cpp_state"] = (self.T, k_mode, [s.key for s in self.all_solids])
+
+    methods: dict = {}          # PhaseEquilibrium's methods as installed (filled at the end of install())
+
+    def twin(self, verbose):
+        d = self.__dict__
+        tw = d.get("_cpp_pe")
+        if tw is None or verbose or type(self) is not PEq or self.lm is not d.get("_cpp_lm"):
+            return None
+        if not d.keys().isdisjoint(methods):                              # instance-level overrides
+            return None
+        cd = PEq.__dict__
+        if any(cd.get(k) is not v for k, v in methods.items()):         # class-level monkeypatching
+            return None
+        T0, km0, keys0 = d["_cpp_state"]
+        if self.T != T0 or self.k_mode != km0 or len(self.all_solids) != len(keys0) \
+                or any(s.key != k for s, k in zip(self.all_solids, keys0)):
+            return None
+        es = self.tpd_early_stop
+        if es is not None and es < 0:                                     # C++: negative = None
+            return None
+        return tw
+
+    def options(self):
+        o = {k: getattr(self, k) for k in _PE_OPTIONS}
+        o["seed_fractions"] = [float(v) for v in o["seed_fractions"]]
+        o["fallback_inner"] = [str(v) for v in o["fallback_inner"]]
+        for k in ("tpd_critical", "tpd_early_stop"):
+            o[k] = None if o[k] is None else float(o[k])
+        o["rand_stall_iterations"] = None if not o["rand_stall_iterations"] else int(o["rand_stall_iterations"])
+        return o
+
+    def init_dict(init):
+        liqs = getattr(init, "liquids", None) or []
+        out = {"names": [], "T_K": math.nan, "liquids": [], "solids": [], "gas": []}
+        if liqs:
+            out["names"] = [str(n) for n in init.names]
+            out["T_K"] = float(init.T_K)
+            out["liquids"] = [[float(v) for v in np.asarray(L.species_amounts if L.species_amounts is not None
+                                                             else L.amounts, dtype=float).ravel()] for L in liqs]
+            out["solids"] = [(str(k), float(v)) for k, v in init.solids.items()]
+            out["gas"] = [(str(k), float(v)) for k, v in init.gas.items()]
+        return out
+
+    def result(d):
+        d["liquids"] = [PE.LiquidPhase(**L) for L in d["liquids"]]
+        return PE.PhaseEquilibriumResult(**d)
+
+    def solve(self, feed, rh, *, solids="all", p_gas=None, gas_total=None, n_air=None, P_atm=1.0, max_liquids=4,
+              max_outer=8, verbose=False, init=None):
+        tw = twin(self, verbose)
+        args = None
+        if tw is not None:
+            try:
+                if isinstance(solids, str):
+                    if solids not in ("all", "none"):
+                        raise ValueError(solids)
+                    sol = solids
+                else:
+                    sol = [str(k) for k in solids]
+                args = ([(str(k), float(v)) for k, v in feed.items()], float(rh), sol,
+                        [(str(k), float(v)) for k, v in (p_gas or {}).items()],
+                        [(str(k), float(v)) for k, v in (gas_total or {}).items()],
+                        math.nan if n_air is None else float(n_air), float(P_atm), int(max_liquids), int(max_outer),
+                        None if init is None else init_dict(init))
+                tw.set_options(options(self))
+            except Exception:
+                args = None
+        if args is not None:
+            e0, j0 = tw.n_eval, tw.n_jac
+            try:
+                d = tw.solve(*args)
+            except _core.PESolveError:
+                d = None
+            finally:
+                lm = self.lm                                    # LiquidModel has no n_jac
+                for k, dv in (("n_eval", tw.n_eval - e0), ("n_jac", tw.n_jac - j0)):
+                    if dv and hasattr(lm, k):
+                        setattr(lm, k, getattr(lm, k) + dv)
+            if d is not None:
+                return result(d)
+        return orig_solve(self, feed, rh, solids=solids, p_gas=p_gas, gas_total=gas_total, n_air=n_air, P_atm=P_atm,
+                          max_liquids=max_liquids, max_outer=max_outer, verbose=verbose, init=init)
+
+    _set(PEq, "__init__", __init__)
+    _set(PEq, "solve", solve)
+
+    def snapshot():
+        methods.clear()
+        methods.update({k: v for k, v in PEq.__dict__.items() if isinstance(v, kinds) and not k.startswith("__")})
+    return snapshot
+
+
 def install() -> None:
     """Route aiomfac_py through the C++ core (idempotent)."""
     if _ORIG:
@@ -354,6 +623,9 @@ def install() -> None:
     _install_lle()
     _install_spinodal()
     _install_gp_partition()
+    _install_sle()
+    snapshot = _install_phase_equilibrium()
+    snapshot()                  # after every patch of PhaseEquilibrium's methods
 
 
 def uninstall() -> None:

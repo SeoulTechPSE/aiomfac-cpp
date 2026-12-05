@@ -6,6 +6,9 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <chrono>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -18,6 +21,8 @@
 #include "aiomfac/lle.hpp"
 #include "aiomfac/spinodal.hpp"
 #include "aiomfac/gp_partition.hpp"
+#include "aiomfac/sle.hpp"
+#include "aiomfac/phase_equilibrium.hpp"
 
 namespace py = pybind11;
 using namespace aiomfac;
@@ -221,6 +226,154 @@ PepOptions pep_opts(double eps_init, int max_outer, double tol, double eps_y, do
     return o;
 }
 
+py::dict named(const NamedValues& v) {
+    py::dict d;
+    for (const auto& kv : v) d[py::str(kv.first)] = kv.second;
+    return d;
+}
+
+/// SLEResult -> the keyword arguments of aiomfac_py.sle.SLEResult
+py::dict sle_dict(const SLEResult& r) {
+    py::dict d;
+    d["status"] = r.status;
+    d["T_K"] = r.T_K;
+    d["rh"] = r.rh;
+    d["ions"] = r.ions;
+    d["feed"] = named(r.feed);
+    d["solids"] = named(r.solids);
+    d["aq_ions"] = named(r.aq_ions);
+    d["water_kg"] = r.water_kg;
+    d["molality"] = named(r.molality);
+    d["ln_a"] = named(r.ln_a);
+    d["si"] = named(r.si);
+    d["active"] = r.active;
+    d["gibbs"] = r.gibbs;
+    d["n_newton"] = r.n_newton;
+    d["n_outer"] = r.n_outer;
+    d["message"] = r.message;
+    d["n_eval"] = r.n_eval;
+    d["gas"] = named(r.gas);
+    d["p_gas"] = named(r.p_gas);
+    return d;
+}
+
+KMode kmode(const std::optional<std::string>& mode) { return mode ? kmode_from_string(*mode) : KMode::Default; }
+
+using Feed = std::map<std::string, double>;
+
+
+// ---- phase equilibrium -------------------------------------------------------------------------------------------
+
+/// any C++ error of a PhaseEquilibrium solve (aiomfac_cpp.patch then reruns the solve in Python, which raises the
+/// Python error with its own message); a pending Python signal is re-raised as itself instead
+struct PESolveError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+void set_pe_options(PEOptions& o, const py::dict& d) {
+    for (const auto& kv : d) {
+        const std::string k = py::cast<std::string>(kv.first);
+        const py::handle v = kv.second;
+        if (k == "tol_tpd") o.tol_tpd = py::cast<double>(v);
+        else if (k == "tpd_critical") o.tpd_critical = v.is_none() ? 0.0 : py::cast<double>(v);
+        else if (k == "tpd_critical_dist") o.tpd_critical_dist = py::cast<double>(v);
+        else if (k == "seed_fractions") o.seed_fractions = py::cast<std::vector<double>>(v);
+        else if (k == "seed_method") o.seed_method = py::cast<std::string>(v);
+        else if (k == "hess_scheme") o.hess_scheme = py::cast<std::string>(v);
+        else if (k == "hess_reuse_tol") o.hess_reuse_tol = py::cast<double>(v);
+        else if (k == "tpd_hess_reuse_tol") o.tpd_hess_reuse_tol = py::cast<double>(v);
+        else if (k == "tpd_method") o.tpd_method = py::cast<std::string>(v);
+        else if (k == "tpd_early_stop") o.tpd_early_stop = v.is_none() ? -1.0 : py::cast<double>(v);
+        else if (k == "inner_method") o.inner_method = py::cast<std::string>(v);
+        else if (k == "si_tol") o.si_tol = py::cast<double>(v);
+        else if (k == "fallback_inner") o.fallback_inner = py::cast<std::vector<std::string>>(v);
+        else if (k == "fallback_first") o.fallback_first = py::cast<bool>(v);
+        else if (k == "rand_stall_iterations") o.rand_stall_iterations = v.is_none() ? 0 : py::cast<int>(v);
+        else if (k == "warm_project") o.warm_project = py::cast<double>(v);
+        else if (k == "liquid_exchange") o.liquid_exchange = py::cast<bool>(v);
+        else if (k == "tpd_min_water") o.tpd_min_water = py::cast<double>(v);
+        else if (k == "newton_mu0") o.newton_mu0 = py::cast<double>(v);
+        else if (k == "newton_mu_factor") o.newton_mu_factor = py::cast<double>(v);
+        else if (k == "newton_mu_min") o.newton_mu_min = py::cast<double>(v);
+        else if (k == "trace_tol") o.trace_tol = py::cast<double>(v);
+        else throw std::invalid_argument("unknown PhaseEquilibrium option " + k);
+    }
+}
+
+/// PEResult -> keyword arguments of aiomfac_py.phase_equilibrium.PhaseEquilibriumResult (liquids as dicts of
+/// LiquidPhase keyword arguments)
+py::dict pe_dict(const PEResult& r) {
+    py::dict d;
+    d["status"] = r.status;
+    d["T_K"] = r.T_K;
+    d["rh"] = r.rh;
+    py::list liqs;
+    for (const auto& L : r.liquids) {
+        py::dict l;
+        l["amounts"] = to_np(L.amounts);
+        l["ln_a"] = to_np(L.ln_a);
+        l["names"] = L.names;
+        const bool sp = !L.species_names.empty();
+        l["species_names"] = sp ? py::object(py::cast(L.species_names)) : py::object(py::none());
+        l["species_amounts"] = sp ? py::object(to_np(L.species_amounts)) : py::object(py::none());
+        l["species_ln_a"] = sp ? py::object(to_np(L.species_ln_a)) : py::object(py::none());
+        liqs.append(l);
+    }
+    d["liquids"] = liqs;
+    d["solids"] = named(r.solids);
+    d["si"] = named(r.si);
+    d["gibbs"] = r.gibbs;
+    d["checks"] = named(r.checks);
+    d["tpd_min"] = r.tpd_min;
+    d["n_outer"] = r.n_outer;
+    d["message"] = r.message;
+    d["names"] = r.names;
+    d["gas"] = named(r.gas);
+    d["p_gas"] = named(r.p_gas);
+    d["tpd_nontrivial"] = r.tpd_nontrivial;
+    d["near_critical"] = r.has_near_critical ? py::object(py::make_tuple(r.near_critical_tpd, r.near_critical_dist))
+                                             : py::object(py::none());
+    return d;
+}
+
+/// solve with the GIL released; pending Python signals (Ctrl-C, SIGALRM time limits) are checked every few ms and
+/// abort the solve, re-raising the signal handler's exception
+template <class F>
+auto pe_call(PhaseEquilibrium& pe, F&& f) {
+    using clock = std::chrono::steady_clock;
+    bool signalled = false;
+    clock::time_point next = clock::now();
+    struct Reset {
+        PhaseEquilibrium& pe;
+        ~Reset() { pe.interrupt = nullptr; }
+    } reset{pe};
+    pe.interrupt = [&]() {
+        const auto now = clock::now();
+        if (now < next) return false;
+        next = now + std::chrono::milliseconds(5);
+        py::gil_scoped_acquire gil;
+        if (PyErr_CheckSignals() != 0) {
+            signalled = true;          // the exception stays set in this thread until it is raised below
+            return true;
+        }
+        return false;
+    };
+    try {
+        py::gil_scoped_release release;
+        return f();
+    } catch (const PEInterrupted&) {
+        if (signalled) throw py::error_already_set();
+        throw PESolveError("interrupted");
+    } catch (const py::error_already_set&) {
+        throw;
+    } catch (const std::exception& e) {
+        if (signalled) throw py::error_already_set();
+        throw PESolveError(e.what());
+    }
+}
+
+NamedValues pairs_list(const std::vector<std::pair<std::string, double>>& v) { return NamedValues(v.begin(), v.end()); }
+
 }  // namespace
 
 PYBIND11_MODULE(_core, m) {
@@ -356,4 +509,166 @@ PYBIND11_MODULE(_core, m) {
         py::arg("salt"), py::arg("organics"), py::arg("n_salt"), py::arg("T_K"), py::arg("RH"), py::arg("V_gas_m3"),
         py::arg("max_iter") = 60, py::arg("relax") = 0.5, py::arg("tol") = 1.0e-6, py::arg("n_water_bracket") = py::none(),
         py::arg("check_lle") = true, py::arg("method") = "lm", py::arg("n_stages") = 8);
+
+    // ---- solid-liquid equilibrium (aiomfac_py.sle) ----------------------------------------------------------------
+    py::class_<SLESolver>(m, "SLESolver")
+        .def(py::init([](const std::vector<std::string>& ions, std::optional<std::vector<std::string>> solids,
+                         std::optional<std::string> mode, double M_cap) {
+                 return std::make_unique<SLESolver>(ions, solids, kmode(mode), M_cap);
+             }),
+             py::arg("ions"), py::arg("solids") = py::none(), py::arg("mode") = py::none(), py::arg("M_cap") = 400.0)
+        .def_property_readonly("ions", &SLESolver::ions)
+        .def_property_readonly("solid_keys", &SLESolver::solid_keys)
+        .def(
+            "solve",
+            [](SLESolver& s, const Feed& feed, double T_K, double rh, const NamedValues& p_gas, bool warm, double tol,
+               int max_outer, int max_newton) {
+                SLEResult r;
+                {
+                    py::gil_scoped_release release;
+                    r = s.solve(feed, T_K, rh, p_gas, warm, tol, max_outer, max_newton);
+                }
+                return sle_dict(r);
+            },
+            py::arg("feed"), py::arg("T_K"), py::arg("rh"), py::arg("p_gas") = NamedValues{}, py::arg("warm") = false,
+            py::arg("tol") = 1.0e-9, py::arg("max_outer") = 80, py::arg("max_newton") = 80)
+        .def(
+            "solve_closed",
+            [](SLESolver& s, const Feed& feed, const NamedValues& gas_total, double T_K, double rh, double n_air,
+               double P_atm, double tol) {
+                SLEResult r;
+                {
+                    py::gil_scoped_release release;
+                    r = s.solve_closed(feed, gas_total, T_K, rh, n_air, P_atm, tol);
+                }
+                return sle_dict(r);
+            },
+            py::arg("feed"), py::arg("gas_total"), py::arg("T_K"), py::arg("rh"), py::arg("n_air"),
+            py::arg("P_atm") = 1.0, py::arg("tol") = 1.0e-9)
+        .def(
+            "scan_rh",
+            [](SLESolver& s, const Feed& feed, double T_K, const std::vector<double>& grid, bool descending) {
+                std::vector<SLEResult> rs;
+                {
+                    py::gil_scoped_release release;
+                    rs = s.scan_rh(feed, T_K, grid, descending);
+                }
+                py::list out;
+                for (const auto& r : rs) out.append(sle_dict(r));
+                return out;
+            },
+            py::arg("feed"), py::arg("T_K"), py::arg("rh_grid"), py::arg("descending") = false)
+        .def(
+            "aqueous_state",
+            [](SLESolver& s, const Feed& feed, double T_K, double rh) {
+                SLEResult r;
+                {
+                    py::gil_scoped_release release;
+                    r = s.aqueous_state(feed, T_K, rh);
+                }
+                return sle_dict(r);
+            },
+            py::arg("feed"), py::arg("T_K"), py::arg("rh"))
+        .def("deliquescence_rh", &SLESolver::deliquescence_rh, py::arg("feed"), py::arg("T_K"), py::arg("lo") = 0.05,
+             py::arg("hi") = 0.995, py::arg("tol") = 2.0e-4, py::call_guard<py::gil_scoped_release>())
+        .def("full_dissolution_rh", &SLESolver::full_dissolution_rh, py::arg("feed"), py::arg("T_K"),
+             py::arg("lo") = 0.05, py::arg("hi") = 0.995, py::arg("tol") = 2.0e-4,
+             py::call_guard<py::gil_scoped_release>())
+        .def(
+            "efflorescence_rh",
+            [](SLESolver& s, const Feed& feed, double T_K, double default_ln_s_crit, const Feed& by_solid, double lo,
+               double hi, double tol) {
+                EfflorescenceResult r;
+                {
+                    py::gil_scoped_release release;
+                    r = s.efflorescence_rh(feed, T_K, default_ln_s_crit, by_solid, lo, hi, tol);
+                }
+                py::dict d;
+                d["rh"] = r.rh;
+                d["salt"] = r.salt ? py::object(py::str(*r.salt)) : py::object(py::none());
+                return d;
+            },
+            py::arg("feed"), py::arg("T_K"), py::arg("default_ln_s_crit") = 0.5, py::arg("by_solid") = Feed{},
+            py::arg("lo") = 0.05, py::arg("hi") = 0.995, py::arg("tol") = 2.0e-4);
+
+    // ---- phase equilibrium (aiomfac_py.phase_equilibrium) ---------------------------------------------------------
+    py::register_exception<PESolveError>(m, "PESolveError");
+    py::class_<PhaseEquilibrium>(m, "PhaseEquilibrium")
+        .def(py::init([](const CompList& organics, const std::vector<std::string>& ions, double T_K,
+                         std::optional<std::string> k_mode, std::optional<std::vector<std::string>> solid_keys,
+                         const std::string& speciation) {
+                 std::vector<Component> orgs;
+                 for (const auto& [num, name, sub] : organics) orgs.push_back(Component{num, name, sub});
+                 return std::make_unique<PhaseEquilibrium>(orgs, ions, T_K, k_mode.value_or(""), solid_keys,
+                                                           speciation);
+             }),
+             py::arg("organics"), py::arg("ions"), py::arg("T_K"), py::arg("k_mode") = py::none(),
+             py::arg("solid_keys") = py::none(), py::arg("speciation") = "explicit")
+        .def_property_readonly("names", &PhaseEquilibrium::names)
+        .def_property_readonly("species_names", &PhaseEquilibrium::species_names)
+        .def_property_readonly("solid_keys", &PhaseEquilibrium::solid_keys)
+        .def_property_readonly("T", &PhaseEquilibrium::T)
+        .def_property_readonly("n_eval", &PhaseEquilibrium::n_eval)
+        .def_property_readonly("n_jac", &PhaseEquilibrium::n_jac)
+        .def("set_options", [](PhaseEquilibrium& pe, const py::dict& d) { set_pe_options(pe.options, d); })
+        .def(
+            "solve",
+            [](PhaseEquilibrium& pe, const std::vector<std::pair<std::string, double>>& feed, double rh,
+               const py::object& solids, const std::vector<std::pair<std::string, double>>& p_gas,
+               const std::vector<std::pair<std::string, double>>& gas_total, double n_air, double P_atm,
+               int max_liquids, int max_outer, const py::object& init) {
+                PESolids sol;
+                if (py::isinstance<py::str>(solids)) {
+                    const std::string k = py::cast<std::string>(solids);
+                    if (k == "all") sol.kind = PESolids::Kind::All;
+                    else if (k == "none") sol.kind = PESolids::Kind::None;
+                    else throw std::invalid_argument("solids must be 'all', 'none' or a list of keys");
+                } else {
+                    sol.kind = PESolids::Kind::List;
+                    sol.keys = py::cast<std::vector<std::string>>(solids);
+                }
+                // init: None, or a dict with names, T_K, liquids (amount lists), solids, gas
+                std::optional<PEInit> in;
+                if (!init.is_none()) {
+                    const py::dict d = init;
+                    in.emplace();
+                    in->names = py::cast<std::vector<std::string>>(d["names"]);
+                    in->T_K = py::cast<double>(d["T_K"]);
+                    in->liquids = py::cast<std::vector<std::vector<double>>>(d["liquids"]);
+                    in->solids = pairs_list(py::cast<std::vector<std::pair<std::string, double>>>(d["solids"]));
+                    in->gas = pairs_list(py::cast<std::vector<std::pair<std::string, double>>>(d["gas"]));
+                }
+                const NamedValues fv = pairs_list(feed), pg = pairs_list(p_gas), gt = pairs_list(gas_total);
+                const PEResult r = pe_call(pe, [&] {
+                    return pe.solve(fv, rh, sol, pg, gt, n_air, P_atm, max_liquids, max_outer, in ? &*in : nullptr);
+                });
+                return pe_dict(r);
+            },
+            py::arg("feed"), py::arg("rh"), py::arg("solids") = "all",
+            py::arg("p_gas") = std::vector<std::pair<std::string, double>>{},
+            py::arg("gas_total") = std::vector<std::pair<std::string, double>>{},
+            py::arg("n_air") = std::numeric_limits<double>::quiet_NaN(), py::arg("P_atm") = 1.0,
+            py::arg("max_liquids") = 4, py::arg("max_outer") = 8, py::arg("init") = py::none());
+    m.def(
+        "binary_saturation",
+        [](const std::string& solid, double T_K, std::optional<std::string> mode, double M_cap) {
+            BinarySaturation r;
+            {
+                py::gil_scoped_release release;
+                r = binary_saturation(solid, T_K, kmode(mode), M_cap);
+            }
+            py::dict d;
+            d["molality"] = r.molality;
+            d["aw"] = r.aw;
+            d["T_K"] = r.T_K;
+            return d;
+        },
+        py::arg("solid"), py::arg("T_K"), py::arg("mode") = py::none(), py::arg("M_cap") = 400.0);
+    m.def(
+        "implied_ln_s_crit",
+        [](const std::string& solid, double T_K, double rh_eff, std::optional<std::string> mode) {
+            py::gil_scoped_release release;
+            return implied_ln_s_crit(solid, T_K, rh_eff, kmode(mode));
+        },
+        py::arg("solid"), py::arg("T_K"), py::arg("rh_eff"), py::arg("mode") = py::none());
 }

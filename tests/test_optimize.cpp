@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "aiomfac/linprog.hpp"
 #include "aiomfac/optimize.hpp"
 
 using json = nlohmann::json;
@@ -63,6 +64,51 @@ Vec vec(const json& a) {
     return v;
 }
 
+double rosen_s(const Vec& x) {
+    const double a = x[1] - x[0] * x[0], b = 1 - x[0];
+    return 100.0 * (a * a) + b * b;
+}
+
+double softmax_quad(const Vec& th) {
+    double mx = th[0];
+    for (double v : th) mx = std::max(mx, v);
+    Vec t(th.size());
+    double s = 0.0;
+    for (size_t i = 0; i < th.size(); ++i) s += (t[i] = std::exp(th[i] - mx));
+    for (double& v : t) v /= s;
+    const double w[4] = {0.3, -0.2, 0.5, 0.1};
+    double a = 0.0, b = 0.0;
+    for (size_t i = 0; i < t.size(); ++i) a += t[i] * std::log(t[i] + 1e-3);
+    for (size_t i = 0; i < t.size(); ++i) b += w[i] * t[i];
+    const double d = t[0] - 0.25;
+    return a + b + 2.0 * (d * d);
+}
+
+double bowl(const Vec& x) {
+    double a = 0.0, b = 0.0;
+    for (size_t i = 0; i < x.size(); ++i) {
+        const double v = (i + 1.0) * (x[i] - 0.5);
+        a += v * v;
+    }
+    for (double v : x) b += (v * v) * (v * v);
+    return a + 0.1 * b;
+}
+
+DenseMatrix mat(const json& a, int n) {
+    if (a.is_null()) return DenseMatrix(0, n);
+    DenseMatrix m(static_cast<int>(a.size()), n);
+    for (int i = 0; i < m.rows; ++i)
+        for (int j = 0; j < n; ++j) m(i, j) = a[i][j].get<double>();
+    return m;
+}
+
+Vec bvec(const json& a, double none) {
+    Vec v;
+    if (a.is_null()) return v;
+    for (const auto& e : a) v.push_back(e.is_null() ? none : e.get<double>());
+    return v;
+}
+
 }  // namespace
 
 int main() {
@@ -103,6 +149,50 @@ int main() {
                   r.converged == c["converged"].get<bool>(),
               name + ": brentq iterations/calls/flag");
     }
+    double worst_bfgs = 0.0, worst_lp = 0.0;
+    for (const auto& c : gd["bfgs"]) {
+        const std::string name = c["name"].get<std::string>();
+        ScalarFn fn = name.rfind("rosen", 0) == 0 ? ScalarFn(rosen_s) : name.rfind("softmax", 0) == 0 ? ScalarFn(softmax_quad)
+                                                                                                    : ScalarFn(bowl);
+        const MinimizeResult r = minimize_bfgs(fn, vec(c["x0"]), c["gtol"].get<double>(), c["maxiter"].get<int>());
+        double d = 0.0;
+        const Vec xe = vec(c["x"]);
+        for (size_t i = 0; i < xe.size(); ++i) d = std::max(d, std::fabs(r.x[i] - xe[i]));
+        worst_bfgs = std::max(worst_bfgs, d);
+        // numpy's BLAS (Accelerate) sums some dot products of length >= 4 in SIMD lanes, so the last bits of the
+        // BFGS update (and with them the iterates near the finite-difference noise floor) can differ there
+        if (name == "softmax4") {
+            check(std::fabs(r.fun - c["fun"].get<double>()) < 1e-9 && r.status == c["status"].get<int>(),
+                  name + ": BFGS minimum / status");
+            continue;
+        }
+        check(d < 1e-8 && std::fabs(r.fun - c["fun"].get<double>()) < 1e-10, name + ": BFGS solution");
+        check(r.nit == c["nit"].get<int>() && r.nfev == c["nfev"].get<int>() && r.njev == c["njev"].get<int>() &&
+                  r.status == c["status"].get<int>(),
+              name + ": BFGS nit/nfev/njev/status " + std::to_string(r.nit) + "/" + std::to_string(r.nfev) + "/" +
+                  std::to_string(r.njev) + "/" + std::to_string(r.status));
+    }
+    for (const auto& c : gd["linprog"]) {
+        const std::string name = c["name"].get<std::string>();
+        const Vec cc = vec(c["c"]);
+        const int n = static_cast<int>(cc.size());
+        const LinprogResult r = linprog(cc, mat(c["A_ub"], n), bvec(c["b_ub"], 0), mat(c["A_eq"], n), bvec(c["b_eq"], 0),
+                                        bvec(c["lb"], -LP_INF), bvec(c["ub"], LP_INF));
+        check(r.status == c["status"].get<int>(), name + ": linprog status " + std::to_string(r.status));
+        if (!c.contains("x")) continue;
+        double d = std::fabs(r.fun - c["fun"].get<double>());
+        const Vec xe = vec(c["x"]), ee = vec(c["eqlin"]), ie = vec(c["ineqlin"]);
+        check(r.x.size() == xe.size() && r.eqlin_marginals.size() == ee.size() && r.ineqlin_marginals.size() == ie.size(),
+              name + ": linprog sizes");
+        for (size_t i = 0; i < xe.size() && i < r.x.size(); ++i) d = std::max(d, std::fabs(r.x[i] - xe[i]));
+        for (size_t i = 0; i < ee.size() && i < r.eqlin_marginals.size(); ++i)
+            d = std::max(d, std::fabs(r.eqlin_marginals[i] - ee[i]));
+        for (size_t i = 0; i < ie.size() && i < r.ineqlin_marginals.size(); ++i)
+            d = std::max(d, std::fabs(r.ineqlin_marginals[i] - ie[i]));
+        worst_lp = std::max(worst_lp, d);
+        check(d < 1e-12, name + ": linprog x / fun / marginals");
+    }
+    std::printf("worst BFGS solution difference %.2e, worst linprog difference %.2e\n", worst_bfgs, worst_lp);
     std::printf("worst least_squares solution difference %.2e\n%d checks, %d failures\n", worst, g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

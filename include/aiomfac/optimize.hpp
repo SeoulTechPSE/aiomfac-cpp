@@ -3,6 +3,8 @@
 // * brentq: scipy.optimize.brentq (scipy/optimize/Zeros/brentq.c)
 // * least_squares_trf: scipy.optimize.least_squares(method="trf", jac="2-point", x_scale=1.0, loss="linear",
 //   tr_solver="exact") with bounds (scipy/optimize/_lsq/trf.py, common.py; _numdiff.approx_derivative)
+// * minimize_bfgs: scipy.optimize.minimize(method="BFGS") without a gradient (2-point differences with the absolute
+//   step sqrt(eps)), line search wolfe1 (MINPACK dcsrch, _dcsrch.py) with the wolfe2 fallback (_linesearch.py)
 #pragma once
 
 #include <functional>
@@ -35,5 +37,18 @@ struct LeastSquaresResult {
 LeastSquaresResult least_squares_trf(const ResidualFn& fun, std::vector<double> x0, const std::vector<double>& lb,
                                      const std::vector<double>& ub, double ftol = 1e-8, double xtol = 1e-8,
                                      double gtol = 1e-8, int max_nfev = -1);
+
+using ScalarFn = std::function<double(const std::vector<double>&)>;
+
+struct MinimizeResult {
+    std::vector<double> x, jac;
+    double fun = 0.0;
+    int nit = 0, nfev = 0, njev = 0;
+    int status = 0;               // SciPy's: 0 success, 1 maxiter, 2 precision loss (line search failed), 3 nan
+};
+
+/// scipy.optimize.minimize(fun, x0, method="BFGS", options={"gtol": gtol, "maxiter": maxiter}) (norm = inf,
+/// xrtol = 0, c1 = 1e-4, c2 = 0.9); maxiter < 0 means 200 * len(x0). Exceptions thrown by fun propagate.
+MinimizeResult minimize_bfgs(const ScalarFn& fun, std::vector<double> x0, double gtol = 1e-5, int maxiter = -1);
 
 }  // namespace aiomfac
